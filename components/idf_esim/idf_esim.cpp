@@ -402,58 +402,163 @@ static uint16_t response_sw(const std::vector<uint8_t>& resp)
     return static_cast<uint16_t>((resp[resp.size() - 2] << 8) | resp[resp.size() - 1]);
 }
 
+// 日志行上限 192，错误串必须压成单行短文本
+static std::string one_line_short(std::string value, size_t max_len = 120)
+{
+    for (char& ch : value) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+    }
+    // 压缩连续空格
+    std::string out;
+    out.reserve(value.size());
+    bool prev_space = false;
+    for (char ch : value) {
+        if (ch == ' ') {
+            if (prev_space) continue;
+            prev_space = true;
+            out.push_back(' ');
+        } else {
+            prev_space = false;
+            out.push_back(ch);
+        }
+    }
+    while (!out.empty() && out.front() == ' ') out.erase(0, 1);
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (out.size() > max_len) {
+        out.resize(max_len - 3);
+        out += "...";
+    }
+    return out;
+}
+
+// ISO 7816 MANAGE CHANNEL / SELECT DF：部分模组(如 ML307)对 AT+CCHO="<AID>" 回
+// CME ERROR 3(operation not allowed)，但 CSIM 透传 APDU 正常。用 CSIM 开通道再 SELECT ISD-R。
+static esp_err_t csim_exchange(const std::vector<uint8_t>& apdu,
+                               std::vector<uint8_t>& response,
+                               std::string& message,
+                               uint32_t timeout_ms = 30000)
+{
+    std::string hex = bytes_to_hex(apdu);
+    char head[32];
+    snprintf(head, sizeof(head), "AT+CSIM=%u,\"", static_cast<unsigned>(hex.size()));
+    std::string cmd = head;
+    cmd += hex;
+    cmd += "\"";
+    std::string resp;
+    esp_err_t err = idf_modem_send_at(cmd, timeout_ms, resp);
+    if (err != ESP_OK) {
+        message = one_line_short(resp.empty() ? std::string(esp_err_to_name(err)) : resp);
+        return err;
+    }
+    if (!parse_quoted_hex_response(resp, "+CSIM:", response, message)) {
+        if (!parse_quoted_hex_response(resp, "CSIM", response, message)) {
+            message = one_line_short("CSIM解析失败:" + (resp.empty() ? message : trim_copy(resp)));
+            return ESP_FAIL;
+        }
+    }
+    if (response.size() < 2) {
+        message = "CSIM响应过短";
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t cgla_exchange(int channel,
+                               const std::vector<uint8_t>& apdu,
+                               std::vector<uint8_t>& response,
+                               std::string& message,
+                               uint32_t timeout_ms = 30000)
+{
+    std::string hex = bytes_to_hex(apdu);
+    char head[48];
+    snprintf(head, sizeof(head), "AT+CGLA=%d,%u,\"", channel, static_cast<unsigned>(hex.size()));
+    std::string cmd = head;
+    cmd += hex;
+    cmd += "\"";
+    std::string resp;
+    esp_err_t err = idf_modem_send_at(cmd, timeout_ms, resp);
+    if (err != ESP_OK) {
+        message = one_line_short(resp.empty() ? std::string(esp_err_to_name(err)) : resp);
+        return err;
+    }
+    if (!parse_quoted_hex_response(resp, "+CGLA:", response, message) || response.size() < 2) {
+        message = one_line_short(resp.empty() ? message : trim_copy(resp));
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void cleanup_stale_channels()
+{
+    for (int ch = 1; ch <= 3; ++ch) {
+        char cchc[24];
+        snprintf(cchc, sizeof(cchc), "AT+CCHC=%d", ch);
+        std::string ignored;
+        idf_modem_send_at(cchc, 2000, ignored);
+    }
+    for (int ch = 1; ch <= 3; ++ch) {
+        std::vector<uint8_t> apdu = {0x00, 0x70, 0x80, static_cast<uint8_t>(ch)};
+        std::vector<uint8_t> resp;
+        std::string ignored;
+        csim_exchange(apdu, resp, ignored, 2000);
+    }
+}
+
+static bool sw_select_ok(uint16_t sw)
+{
+    // 9000 成功；61xx 有后续 FCI；6283 文件已停用但已选中(部分卡)
+    if (sw == 0x9000 || sw == 0x6283) return true;
+    if ((sw >> 8) == 0x61) return true;
+    return false;
+}
+
 class EsimApduSession {
 public:
     esp_err_t open(std::string& message)
     {
         if (m_open) return ESP_OK;
-        std::string cmd = "AT+CCHO=\"";
-        cmd += ISDR_AID_HEX;
-        cmd += "\"";
-        std::string resp;
-        esp_err_t err = idf_modem_send_at(cmd, 30000, resp);
-        if (err != ESP_OK || !parse_ccho_channel(resp, m_channel)) {
-            // 上次会话异常退出可能残留逻辑通道，先清理 1..3 再重试一次。
-            for (int ch = 1; ch <= 3; ++ch) {
-                char cchc[24];
-                snprintf(cchc, sizeof(cchc), "AT+CCHC=%d", ch);
-                std::string ignored;
-                idf_modem_send_at(cchc, 3000, ignored);
-            }
-            resp.clear();
-            err = idf_modem_send_at(cmd, 30000, resp);
+        reset_state();
+        cleanup_stale_channels();
+
+        std::string last_err;
+
+        // 1) 标准 CCHO+AID（多数高通/移远模组）
+        if (open_ccho_with_aid(last_err) == ESP_OK) return ESP_OK;
+
+        // 2) 裸 CCHO 开通道，再 SELECT ISD-R（部分模组禁止 CCHO 带 AID）
+        if (open_ccho_bare_then_select(last_err) == ESP_OK) {
+            idf_log_line("eSIM 通道: CCHO裸开+SELECT");
+            return ESP_OK;
         }
-        if (err != ESP_OK || !parse_ccho_channel(resp, m_channel)) {
-            message = "打开 eUICC 逻辑通道失败：";
-            message += resp.empty() ? esp_err_to_name(err) : resp;
-            return err == ESP_OK ? ESP_FAIL : err;
+
+        // 3) CSIM MANAGE CHANNEL + SELECT（ML307 实测开通道可用）
+        if (open_csim_then_select(last_err) == ESP_OK) {
+            idf_log_line("eSIM 通道: CSIM+SELECT");
+            return ESP_OK;
         }
-        if (m_channel <= 0 || m_channel > 19) {
-            char buf[96];
-            snprintf(buf, sizeof(buf), "模组返回了不支持的逻辑通道 %d", m_channel);
-            message = buf;
-            // close() 只在 m_open 时生效，这里通道确实已被模组打开，必须直接关掉，
-            // 否则超范围通道会一直泄漏到卡上逻辑通道耗尽
-            char cchc[24];
-            snprintf(cchc, sizeof(cchc), "AT+CCHC=%d", m_channel);
-            std::string ignored;
-            idf_modem_send_at(cchc, 5000, ignored);
-            m_channel = 0;
-            return ESP_FAIL;
-        }
-        m_open = true;
-        return ESP_OK;
+
+        message = one_line_short(std::string("打开eUICC失败:") + last_err, 160);
+        return ESP_FAIL;
     }
 
     void close()
     {
         if (!m_open) return;
-        char cmd[32];
-        snprintf(cmd, sizeof(cmd), "AT+CCHC=%d", m_channel);
-        std::string ignored;
-        idf_modem_send_at(cmd, 5000, ignored);
-        m_open = false;
-        m_channel = 0;
+        if (m_transport == Transport::Csim || m_transport == Transport::CglaAfterCsim) {
+            std::vector<uint8_t> apdu = {
+                0x00, 0x70, 0x80, static_cast<uint8_t>(m_channel & 0xFF)
+            };
+            std::vector<uint8_t> resp;
+            std::string ignored;
+            csim_exchange(apdu, resp, ignored, 5000);
+        }
+        if (m_transport == Transport::Ccho || m_transport == Transport::CglaAfterCsim) {
+            char cmd[32];
+            snprintf(cmd, sizeof(cmd), "AT+CCHC=%d", m_channel);
+            std::string ignored;
+            idf_modem_send_at(cmd, 5000, ignored);
+        }
+        reset_state();
     }
 
     ~EsimApduSession()
@@ -466,27 +571,18 @@ public:
                             std::string& message)
     {
         if (!m_open) {
-            message = "eUICC 逻辑通道未打开";
+            message = "eUICC通道未打开";
             return ESP_ERR_INVALID_STATE;
         }
-        std::string hex = bytes_to_hex(apdu);
-        char head[48];
-        snprintf(head, sizeof(head), "AT+CGLA=%d,%u,\"", m_channel, static_cast<unsigned>(hex.size()));
-        std::string cmd = head;
-        cmd += hex;
-        cmd += "\"";
-        std::string resp;
-        esp_err_t err = idf_modem_send_at(cmd, 30000, resp);
-        if (err != ESP_OK) {
-            message = resp.empty() ? std::string(esp_err_to_name(err)) : resp;
-            return err;
+
+        if (m_transport == Transport::Ccho || m_transport == Transport::CglaAfterCsim) {
+            esp_err_t err = cgla_exchange(m_channel, apdu, response, message);
+            if (err == ESP_OK) return ESP_OK;
+            if (m_transport == Transport::Ccho) return err;
+            // CglaAfterCsim：CGLA 失败再试 CSIM
         }
-        if (!parse_quoted_hex_response(resp, "+CGLA:", response, message)) return ESP_FAIL;
-        if (response.size() < 2) {
-            message = "APDU 响应过短";
-            return ESP_FAIL;
-        }
-        return ESP_OK;
+
+        return csim_exchange(apdu, response, message);
     }
 
     esp_err_t exchange_store_data(const std::vector<uint8_t>& payload,
@@ -505,7 +601,7 @@ public:
             bool last = (offset + n == payload.size());
             std::vector<uint8_t> apdu;
             apdu.reserve(5 + n);
-            apdu.push_back(class_byte_for_channel(0x80, m_channel));
+            apdu.push_back(cla_byte(0x80));
             apdu.push_back(0xE2);
             apdu.push_back(last ? 0x91 : 0x11);
             apdu.push_back(p2);
@@ -525,6 +621,224 @@ public:
     }
 
 private:
+    enum class Transport : uint8_t {
+        None = 0,
+        Ccho,            // CCHO 打开，全程 CGLA；CLA 编码通道
+        Csim,            // CSIM 开通道+透传；CLA 编码通道
+        CglaAfterCsim,   // CSIM 开通道，优先 CGLA；CLA 不编码通道(会话号已指通道)
+    };
+
+    void reset_state()
+    {
+        m_open = false;
+        m_channel = 0;
+        m_transport = Transport::None;
+        m_embed_channel_in_cla = true;
+    }
+
+    uint8_t cla_byte(uint8_t base_cla) const
+    {
+        if (!m_embed_channel_in_cla) return base_cla;
+        return class_byte_for_channel(base_cla, m_channel);
+    }
+
+    esp_err_t open_ccho_with_aid(std::string& message)
+    {
+        std::string cmd = "AT+CCHO=\"";
+        cmd += ISDR_AID_HEX;
+        cmd += "\"";
+        std::string resp;
+        esp_err_t err = idf_modem_send_at(cmd, 20000, resp);
+        if (err != ESP_OK || !parse_ccho_channel(resp, m_channel)) {
+            message = one_line_short(std::string("CCHO+AID:") +
+                                     (resp.empty() ? esp_err_to_name(err) : trim_copy(resp)));
+            m_channel = 0;
+            return ESP_FAIL;
+        }
+        if (m_channel <= 0 || m_channel > 19) {
+            message = "CCHO通道号非法";
+            m_channel = 0;
+            return ESP_FAIL;
+        }
+        m_transport = Transport::Ccho;
+        m_embed_channel_in_cla = true;
+        m_open = true;
+        return ESP_OK;
+    }
+
+    esp_err_t open_ccho_bare_then_select(std::string& message)
+    {
+        cleanup_stale_channels();
+        // 3GPP：无 DF name 时仅打开逻辑通道
+        std::string resp;
+        esp_err_t err = idf_modem_send_at("AT+CCHO", 15000, resp);
+        if (err != ESP_OK || !parse_ccho_channel(resp, m_channel)) {
+            // 少数模组要空参数形式
+            resp.clear();
+            err = idf_modem_send_at("AT+CCHO=\"\"", 15000, resp);
+        }
+        if (err != ESP_OK || !parse_ccho_channel(resp, m_channel) || m_channel <= 0 || m_channel > 19) {
+            message = one_line_short(std::string("CCHO裸开:") +
+                                     (resp.empty() ? esp_err_to_name(err) : trim_copy(resp)));
+            m_channel = 0;
+            return ESP_FAIL;
+        }
+        m_transport = Transport::Ccho;
+        m_embed_channel_in_cla = true;
+        m_open = true;
+        std::string sel_msg;
+        if (select_isdr(sel_msg) != ESP_OK) {
+            force_close_channel();
+            message = one_line_short(std::string("CCHO裸开后SELECT:") + sel_msg);
+            return ESP_FAIL;
+        }
+        return ESP_OK;
+    }
+
+    esp_err_t open_csim_then_select(std::string& message)
+    {
+        cleanup_stale_channels();
+
+        std::vector<uint8_t> open_apdu = {0x00, 0x70, 0x00, 0x00, 0x01};
+        std::vector<uint8_t> open_resp;
+        esp_err_t err = csim_exchange(open_apdu, open_resp, message, 15000);
+        if (err != ESP_OK) {
+            message = one_line_short(std::string("CSIM开通道:") + message);
+            return err;
+        }
+        uint16_t sw = response_sw(open_resp);
+        if (sw != 0x9000 || open_resp.size() < 3) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "CSIM开通道SW=%04X", static_cast<unsigned>(sw));
+            message = buf;
+            return ESP_FAIL;
+        }
+        m_channel = open_resp[0];
+        if (m_channel <= 0 || m_channel > 19) {
+            message = "CSIM通道号非法";
+            m_channel = 0;
+            return ESP_FAIL;
+        }
+
+        // 先按 CSIM 透传 + CLA 含通道；SELECT 成功后再决定是否改走 CGLA
+        m_transport = Transport::Csim;
+        m_embed_channel_in_cla = true;
+        m_open = true;
+
+        std::string sel_msg;
+        if (select_isdr(sel_msg) == ESP_OK) {
+            // SELECT 已成功。尝试后续是否可用 CGLA（CLA 不带通道，会话号区分）
+            // 保持 CSIM 最稳妥；若要用 CGLA 需验证，这里默认继续 CSIM
+            return ESP_OK;
+        }
+
+        // 再试：CGLA + CLA 不编码通道（sessionid 即通道）
+        m_transport = Transport::CglaAfterCsim;
+        m_embed_channel_in_cla = false;
+        if (select_isdr(sel_msg) == ESP_OK) return ESP_OK;
+
+        // 再试：CGLA + CLA 编码通道
+        m_embed_channel_in_cla = true;
+        if (select_isdr(sel_msg) == ESP_OK) return ESP_OK;
+
+        force_close_channel();
+        // 全是 6A82：卡上无 GSMA Consumer ISD-R，不是传输层问题
+        if (sel_msg.find("6A82") != std::string::npos &&
+            sel_msg.find("sw=") != std::string::npos &&
+            sel_msg.find("sw=6E00") == std::string::npos &&
+            sel_msg.find("sw=6985") == std::string::npos) {
+            message = "卡无标准ISD-R(6A82):可作普通SIM,不支持本机ES10c列号/切号";
+        } else {
+            message = one_line_short(std::string("SELECT ISD-R:") + sel_msg);
+        }
+        return ESP_FAIL;
+    }
+
+    // 多组合 SELECT：P2 / Le / 传输层差异是 ML307 类模组的常见坑
+    esp_err_t select_isdr(std::string& message)
+    {
+        std::vector<uint8_t> aid;
+        if (!hex_to_bytes(ISDR_AID_HEX, aid) || aid.empty() || aid.size() > 16) {
+            message = "AID无效";
+            return ESP_FAIL;
+        }
+
+        // p2: 00=返回 FCI, 0C=不返回数据；with_le: case4 末尾加 Le=00
+        // 注意：部分模组(ML307)对带 Le 的 case4 CSIM 直接 CME Incorrect parameters
+        const uint8_t p2_list[] = {0x00, 0x0C};
+        const bool le_list[] = {false, true};
+        std::string attempts;
+        int saw_6a82 = 0;
+        int saw_other_sw = 0;
+
+        for (uint8_t p2 : p2_list) {
+            for (bool with_le : le_list) {
+                if (p2 == 0x0C && with_le) continue;  // 0C 通常无响应体
+                std::vector<uint8_t> apdu;
+                apdu.reserve(6 + aid.size());
+                apdu.push_back(cla_byte(0x00));
+                apdu.push_back(0xA4);
+                apdu.push_back(0x04);
+                apdu.push_back(p2);
+                apdu.push_back(static_cast<uint8_t>(aid.size()));
+                apdu.insert(apdu.end(), aid.begin(), aid.end());
+                if (with_le) apdu.push_back(0x00);
+
+                std::vector<uint8_t> resp;
+                std::string err;
+                esp_err_t rc = transmit_apdu(apdu, resp, err);
+                uint16_t sw = (rc == ESP_OK) ? response_sw(resp) : 0;
+                char tag[48];
+                snprintf(tag, sizeof(tag), "p2=%02X le=%d sw=%04X;",
+                         static_cast<unsigned>(p2), with_le ? 1 : 0,
+                         static_cast<unsigned>(sw));
+                attempts += tag;
+                if (rc == ESP_OK && sw_select_ok(sw)) {
+                    idf_logf("eSIM SELECT ISD-R 成功 (ch=%d p2=%02X)", m_channel, p2);
+                    return ESP_OK;
+                }
+                if (rc == ESP_OK) {
+                    if (sw == 0x6A82) ++saw_6a82;
+                    else if (sw != 0) ++saw_other_sw;
+                } else if (attempts.size() < 80) {
+                    attempts += one_line_short(err, 40);
+                    attempts += ";";
+                }
+            }
+        }
+
+        if (saw_6a82 > 0 && saw_other_sw == 0) {
+            // 明确结论写进 attempts，供上层映射友好文案
+            message = one_line_short(std::string("sw=6A82;") + attempts, 140);
+        } else {
+            message = one_line_short(attempts, 140);
+        }
+        return ESP_FAIL;
+    }
+
+    void force_close_channel()
+    {
+        bool was_open = m_open;
+        int ch = m_channel;
+        Transport t = m_transport;
+        m_open = false;  // 防止 close 递归逻辑混淆
+        if (ch > 0) {
+            std::vector<uint8_t> close_apdu = {
+                0x00, 0x70, 0x80, static_cast<uint8_t>(ch & 0xFF)
+            };
+            std::vector<uint8_t> ignored;
+            std::string ignored_msg;
+            csim_exchange(close_apdu, ignored, ignored_msg, 3000);
+            char cchc[24];
+            snprintf(cchc, sizeof(cchc), "AT+CCHC=%d", ch);
+            std::string ignored_at;
+            idf_modem_send_at(cchc, 3000, ignored_at);
+            (void)was_open;
+            (void)t;
+        }
+        reset_state();
+    }
+
     esp_err_t collect_response(const std::vector<uint8_t>& first,
                                std::vector<uint8_t>& out,
                                std::string& message)
@@ -534,12 +848,12 @@ private:
         while (true) {
             uint16_t sw = response_sw(resp);
             if (sw == 0) {
-                message = "APDU 响应过短";
+                message = "APDU响应过短";
                 return ESP_FAIL;
             }
             size_t data_len = resp.size() - 2;
             if (out.size() + data_len > APDU_RESPONSE_DATA_MAX) {
-                message = "APDU 响应过大";
+                message = "APDU响应过大";
                 return ESP_ERR_NO_MEM;
             }
             out.insert(out.end(), resp.begin(), resp.end() - 2);
@@ -549,13 +863,13 @@ private:
                 return ESP_FAIL;
             }
             if (++get_response_count > GET_RESPONSE_CHAIN_MAX) {
-                message = "APDU 分段响应过多";
+                message = "APDU分段过多";
                 return ESP_FAIL;
             }
 
             uint8_t le = static_cast<uint8_t>(sw & 0xFF);
             std::vector<uint8_t> get_resp = {
-                class_byte_for_channel(0x80, m_channel), 0xC0, 0x00, 0x00, le
+                cla_byte(0x80), 0xC0, 0x00, 0x00, le
             };
             esp_err_t err = transmit_apdu(get_resp, resp, message);
             if (err != ESP_OK) return err;
@@ -564,6 +878,8 @@ private:
 
     int m_channel = 0;
     bool m_open = false;
+    bool m_embed_channel_in_cla = true;
+    Transport m_transport = Transport::None;
 };
 
 static esp_err_t invoke_es10c(const std::vector<uint8_t>& request,
